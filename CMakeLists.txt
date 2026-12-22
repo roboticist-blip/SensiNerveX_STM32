@@ -14,7 +14,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(SensiNerveX
-    VERSION 2.0.0
+    VERSION 2.0.1
     LANGUAGES C ASM
     DESCRIPTION "STM32F405 Federated Learning Vibration Client"
 )
@@ -36,12 +36,15 @@ set(MCU_DEFINES
     USE_HAL_DRIVER
     ARM_MATH_CM4
     __FPU_PRESENT=1
-    USE_FULL_ASSERT
 )
 
 set(CUSTOM_SOURCES
     Core/Src/main.c
-    Core/Src/MPU6050.c
+    Core/Src/BMI270.c
+    Core/Src/bmi270_config.c
+    Core/Src/NorFlash.c
+    Core/Src/RS485.c
+    Core/Src/StatusLED.c
     Core/Src/ComplementaryFilter.c
     Core/Src/FeatureExtractor.c
     Core/Src/NeuralNetwork.c
@@ -49,8 +52,6 @@ set(CUSTOM_SOURCES
     Core/Src/FederatedClient.c
     Core/Src/Utils.c
     Core/Src/AppModule.c
-    Core/Src/SDCard.c
-    Core/Src/diskio.c
     Core/Src/DataLogger.c
 )
 
@@ -67,7 +68,7 @@ set(HAL_SOURCES
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_rcc_ex.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_gpio.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_uart.c
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c.c
+    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim_ex.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pwr.c
@@ -75,12 +76,6 @@ set(HAL_SOURCES
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_dma.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash.c
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash_ex.c
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_sd.c
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_ll_sdmmc.c
-)
-file(GLOB FATFS_SOURCES
-    ${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/FatFs/src/ff.c
-    ${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/FatFs/src/ffunicode.c
 )
 
 set(STARTUP_SOURCE
@@ -93,7 +88,6 @@ set(INCLUDE_DIRS
     Drivers/STM32F4xx_HAL_Driver/Inc/Legacy
     Drivers/CMSIS/Device/ST/STM32F4xx/Include
     Drivers/CMSIS/Include
-    Middlewares/Third_Party/FatFs/src
 )
 
 set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/STM32CubeMX/STM32F405RGTx_FLASH.ld)
@@ -102,7 +96,6 @@ add_executable(${PROJECT_NAME}.elf
     ${CUSTOM_SOURCES}
     ${CUBE_SOURCES}
     ${HAL_SOURCES}
-    ${FATFS_SOURCES}
     ${STARTUP_SOURCE}
 )
 
@@ -131,11 +124,12 @@ target_link_options(${PROJECT_NAME}.elf PRIVATE
     -Wl,-Map=${PROJECT_NAME}.map,--cref
     -Wl,--gc-sections
     -Wl,--print-memory-usage
+    -Wl,-u,_printf_float
     --specs=nano.specs
     --specs=nosys.specs
-    -lm
-    -lc
 )
+
+target_link_libraries(${PROJECT_NAME}.elf PRIVATE m)
 
 add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
     COMMAND arm-none-eabi-objcopy -O binary -S

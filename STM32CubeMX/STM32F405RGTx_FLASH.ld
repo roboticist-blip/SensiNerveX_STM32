@@ -123,6 +123,13 @@ SECTIONS
     _eccmram = .;
   } >CCMRAM AT> FLASH
 
+  /* CPU-only buffers, not loaded and not zeroed at startup */
+  .ccmbss (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.ccmbss*)
+  } >CCMRAM
+
   /* Zero-initialized data (BSS) — zeroed by startup code */
   .bss :
   {

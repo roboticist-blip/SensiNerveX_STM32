@@ -23,7 +23,7 @@
  *   Feature vec:  500 × 4     = 2000 bytes (static, caller-provided)
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #ifndef FEATUREEXTRACTOR_H

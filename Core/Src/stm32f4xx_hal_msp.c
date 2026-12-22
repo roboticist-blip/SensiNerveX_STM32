@@ -123,6 +123,11 @@ void HAL_UART_MspInit(UART_HandleTypeDef* huart)
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF7_USART1;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* The THVD1450 R output floats while transmitting: hold RX idle-high */
+    GPIO_InitStruct.Pin = GPIO_PIN_10;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
     
     /* USART1 interrupt Init */
     HAL_NVIC_SetPriority(USART1_IRQn, 2, 0);
@@ -166,56 +171,31 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* huart)
 }
 
 /**
- * @brief I2C MSP Initialization
- * This function configures the hardware resources for I2C communication.
+ * @brief SPI MSP Initialization: SPI1 = BMI270, SPI2 = NOR flash
  */
-void HAL_I2C_MspInit(I2C_HandleTypeDef* hi2c)
+void HAL_SPI_MspInit(SPI_HandleTypeDef* hspi)
 {
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-  
-  if(hi2c->Instance == I2C1)
-  {
-    __HAL_RCC_I2C1_CLK_ENABLE();
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    
-    /**I2C1 GPIO Configuration
-    PB8     ------> I2C1_SCL
-    PB9     ------> I2C1_SDA
-    */
-    GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
-    GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
-    GPIO_InitStruct.Pull = GPIO_PULLUP;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    GPIO_InitStruct.Alternate = GPIO_AF4_I2C1;
-    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-    
-    /* I2C1 interrupt Init */
-    HAL_NVIC_SetPriority(I2C1_EV_IRQn, 1, 0);
-    HAL_NVIC_EnableIRQ(I2C1_EV_IRQn);
-    HAL_NVIC_SetPriority(I2C1_ER_IRQn, 1, 0);
-    HAL_NVIC_EnableIRQ(I2C1_ER_IRQn);
-  }
-}
+  GPIO_InitTypeDef g = {0};
 
-/**
- * @brief I2C MSP De-Initialization
- */
-void HAL_I2C_MspDeInit(I2C_HandleTypeDef* hi2c)
-{
-  if(hi2c->Instance == I2C1)
+  g.Mode  = GPIO_MODE_AF_PP;
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+
+  if (hspi->Instance == SPI1)
   {
-    /* Peripheral clock disable */
-    __HAL_RCC_I2C1_CLK_DISABLE();
-    
-    /**I2C1 GPIO Configuration
-    PB8     ------> I2C1_SCL
-    PB9     ------> I2C1_SDA
-    */
-    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_8|GPIO_PIN_9);
-    
-    /* I2C1 interrupt DeInit */
-    HAL_NVIC_DisableIRQ(I2C1_EV_IRQn);
-    HAL_NVIC_DisableIRQ(I2C1_ER_IRQn);
+    __HAL_RCC_SPI1_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    g.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+    g.Alternate = GPIO_AF5_SPI1;
+    HAL_GPIO_Init(GPIOA, &g);
+  }
+  else if (hspi->Instance == SPI2)
+  {
+    __HAL_RCC_SPI2_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    g.Pin = GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
+    g.Alternate = GPIO_AF5_SPI2;
+    HAL_GPIO_Init(GPIOB, &g);
   }
 }
 
@@ -228,12 +208,6 @@ void HAL_TIM_Base_MspInit(TIM_HandleTypeDef* htim_base)
   {
     __HAL_RCC_TIM2_CLK_ENABLE();
   }
-  else if (htim_base->Instance == TIM3)
-  {
-    __HAL_RCC_TIM3_CLK_ENABLE();
-    HAL_NVIC_SetPriority(TIM3_IRQn, 1, 0);
-    HAL_NVIC_EnableIRQ(TIM3_IRQn);
-  }
 }
 
 /**
@@ -244,11 +218,6 @@ void HAL_TIM_Base_MspDeInit(TIM_HandleTypeDef* htim_base)
   if (htim_base->Instance == TIM2)
   {
     __HAL_RCC_TIM2_CLK_DISABLE();
-  }
-  else if (htim_base->Instance == TIM3)
-  {
-    __HAL_RCC_TIM3_CLK_DISABLE();
-    HAL_NVIC_DisableIRQ(TIM3_IRQn);
   }
 }
 

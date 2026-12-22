@@ -1,6 +1,7 @@
 /* FederatedClient.c — FL client FSM implementation */
 #include "FederatedClient.h"
 #include "Utils.h"
+#include "RS485.h"
 #include <string.h>
 
 static const uint8_t _ack_seq[2] = { FLC_ACK_BYTE0, FLC_ACK_BYTE1 };
@@ -30,7 +31,7 @@ void FLC_Init(FLC_Handle_t *flc, NN_Handle_t *nn, UART_HandleTypeDef *huart)
     LOG_INF("FL client initialized — STANDALONE MODE (no server required)");
     LOG_INF("  Training locally, FL_LOCAL_EPOCHS=%u", FL_LOCAL_EPOCHS);
 #else
-    LOG_INF("FL client initialized — CONNECTED MODE (server required on UART1)");
+    LOG_INF("FL client initialized — CONNECTED MODE (server required on RS-485)");
     LOG_INF("  FL_LOCAL_EPOCHS=%u, FL_MAX_RETRIES=%u", FL_LOCAL_EPOCHS, FL_MAX_RETRIES);
 #endif
 }
@@ -166,11 +167,12 @@ void FLC_DoUpload(FLC_Handle_t *flc)
         return;
     }
 
-    HAL_StatusTypeDef tx_ret = HAL_UART_Transmit(
+    RS485_FlushRx(flc->huart_fl);
+    HAL_StatusTypeDef tx_ret = RS485_Send(
         flc->huart_fl,
         ser_packet_buf,
-        SER_TOTAL_PACKET_BYTES,
-        10000U   
+        (uint16_t)SER_TOTAL_PACKET_BYTES,
+        10000U
     );
 
     if (tx_ret != HAL_OK) {
@@ -179,10 +181,8 @@ void FLC_DoUpload(FLC_Handle_t *flc)
         _FLC_HandleUploadFailure(flc);
         return;
     }
-    LOG_INF("FL: upload TX complete, waiting for ACK...");
-
     uint8_t ack_buf[2] = {0U, 0U};
-    HAL_StatusTypeDef rx_ret = HAL_UART_Receive(
+    HAL_StatusTypeDef rx_ret = RS485_Receive(
         flc->huart_fl,
         ack_buf,
         2U,
@@ -190,7 +190,7 @@ void FLC_DoUpload(FLC_Handle_t *flc)
     );
 
     if (rx_ret != HAL_OK) {
-        LOG_ERR("FL: ACK timeout (HAL=%d) — is fed_server.py running on RPi?",
+        LOG_ERR("FL: ACK timeout (HAL=%d) — is fed_server.py running?",
                 (int)rx_ret);
         flc->upload_fails++;
         _FLC_HandleUploadFailure(flc);
@@ -206,20 +206,19 @@ void FLC_DoUpload(FLC_Handle_t *flc)
 
     flc->upload_fails     = 0U;
     flc->server_connected = 1U;
-    LOG_INF("FL: ACK received — UPLOADING → DOWNLOADING");
+    /* The server replies with the global model right after the ACK, so start
+     * receiving at once: any logging here would overrun the receiver */
     flc->state = FLC_STATE_DOWNLOADING;
+    FLC_DoDownload(flc);
 }
 
 void FLC_DoDownload(FLC_Handle_t *flc)
 {
-    LOG_INF("FL: DOWNLOADING global model (%u bytes)...",
-            SER_TOTAL_PACKET_BYTES);
-
-    HAL_StatusTypeDef rx_ret = HAL_UART_Receive(
+    HAL_StatusTypeDef rx_ret = RS485_Receive(
         flc->huart_fl,
         ser_packet_buf,
-        SER_TOTAL_PACKET_BYTES,
-        UART_RX_TIMEOUT_MS * 100U
+        (uint16_t)SER_TOTAL_PACKET_BYTES,
+        UART_RX_TIMEOUT_MS
     );
 
     if (rx_ret != HAL_OK) {

@@ -1,36 +1,22 @@
 #!/usr/bin/env python3
 """
-fed_server.py — FedVibroSense Aggregation Server for Raspberry Pi
-Receives local model weights from STM32F405 node(s) over UART,
-performs Federated Averaging (FedAvg), and broadcasts the updated
-global model back to all clients.
+fed_server.py — SensiNerveX aggregation server
+Receives local model weights from an STM32F405 node over RS-485, performs
+Federated Averaging (FedAvg) and returns the global model.
 
 Hardware:
-  Raspberry Pi UART:  /dev/ttyAMA0  (GPIO14=TX, GPIO15=RX)
-  Baud rate:          921600
-  Wire:  RPi GPIO14 (TX, Pin 8)  → STM32 PA10 (UART1 RX)
-         RPi GPIO15 (RX, Pin 10) ← STM32 PA9  (UART1 TX)
-         RPi GND    (Pin 6)       — STM32 GND
+  USB-RS485 adapter with automatic direction control (e.g. /dev/ttyUSB0)
+  Adapter A -> node RS485_A (RJ45 pin 1), adapter B -> node RS485_B (RJ45 pin 2)
+  Common ground, 120 ohm termination at both ends of the line.
+  One node per bus: the protocol carries no node address.
 
-Setup on Raspberry Pi:
-  1. sudo raspi-config → Interface Options → Serial Port
-       "Would you like a login shell over serial?" → NO
-       "Would you like serial port hardware enabled?" → YES
-  2. Reboot
-  3. pip3 install pyserial numpy
+Setup:
+  pip3 install pyserial numpy
 
 Usage:
-  # Single STM32 node, run forever:
-  python3 fed_server.py
+  python3 fed_server.py --port /dev/ttyUSB0 --rounds 50 --save-models
 
-  # Three STM32 nodes, 50 rounds, save models:
-  python3 fed_server.py --port /dev/ttyAMA0 --clients 3 --rounds 50 --save-models
-
-  # Use USB-UART adapter instead of GPIO UART:
-  python3 fed_server.py --port /dev/ttyUSB0 --clients 1
-
-Author:  FedVibroSense Project
-Version: 1.1
+Version: 2.0.1
 """
 
 import serial
@@ -55,6 +41,7 @@ PACKET_SIZE     = HEADER_SIZE + PAYLOAD_BYTES + CRC_SIZE   # 32275 bytes
 
 ACK_BYTES       = bytes([0xAC, 0xAC])
 NACK_BYTES      = bytes([0x0A, 0xCE])
+TURNAROUND_S    = 0.005         # let the node release the RS-485 bus
 
 logging.basicConfig(
     level=logging.INFO,
@@ -92,8 +79,15 @@ def receive_packet(ser: serial.Serial, client_id: int) -> np.ndarray:
     Raises RuntimeError on any validation failure.
     """
     log.info(f"  [Client {client_id}] Waiting for packet ({PACKET_SIZE} bytes)...")
+    # Stay silent on an idle bus: wait for the first byte indefinitely
+    first = b""
+    while not first:
+        first = ser.read(1)
+
     t0 = time.time()
-    raw = ser.read(PACKET_SIZE)
+    ser.timeout = 3
+    raw = first + ser.read(PACKET_SIZE - 1)
+    ser.timeout = 1
     elapsed = time.time() - t0
 
     if len(raw) != PACKET_SIZE:
@@ -205,12 +199,12 @@ def main():
         description="FedVibroSense Aggregation Server",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument('--port',        default='/dev/ttyAMA0',
-                        help='UART serial port')
+    parser.add_argument('--port',        default='/dev/ttyUSB0',
+                        help='RS-485 serial port')
     parser.add_argument('--baud',        default=921600, type=int,
                         help='Baud rate — must match UART_FL_BAUD in Config.h')
-    parser.add_argument('--clients',     default=1, type=int,
-                        help='Number of STM32 nodes per round')
+    parser.add_argument('--clients',     default=1, type=int, choices=[1],
+                        help='Nodes per bus (the protocol is unaddressed)')
     parser.add_argument('--rounds',      default=0, type=int,
                         help='FL rounds to run (0 = run forever)')
     parser.add_argument('--save-models', action='store_true',
@@ -228,7 +222,7 @@ def main():
     round_logger = RoundLogger(args.log_csv)
 
     log.info("=" * 60)
-    log.info("  FedVibroSense Aggregation Server  v1.1")
+    log.info("  FedVibroSense Aggregation Server  v2.0.1")
     log.info("=" * 60)
     log.info(f"  Port:    {args.port} @ {args.baud} baud")
     log.info(f"  Clients: {args.clients} per round")
@@ -245,7 +239,7 @@ def main():
             bytesize=serial.EIGHTBITS,
             parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
-            timeout=60,        
+            timeout=1,
             write_timeout=15,  
         )
         log.info(f"Serial port {args.port} opened successfully")
@@ -273,12 +267,15 @@ def main():
                     weights = receive_packet(ser, c)
                     client_weights.append(weights)
 
+                    time.sleep(TURNAROUND_S)
                     ser.write(ACK_BYTES)
                     ser.flush()
                     log.info(f"  [Client {c}] ACK sent")
 
                 except RuntimeError as e:
                     log.error(f"  [Client {c}] Receive error: {e}")
+                    time.sleep(TURNAROUND_S)
+                    ser.reset_input_buffer()
                     ser.write(NACK_BYTES)
                     ser.flush()
                     log.warning(f"  [Client {c}] NACK sent — client will reset and retry")

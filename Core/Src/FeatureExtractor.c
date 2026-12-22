@@ -22,7 +22,7 @@
  *      (pitch: ±180°, accel_mag: ~9.8 m/s²) — normalization equalizes them
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #include "FeatureExtractor.h"

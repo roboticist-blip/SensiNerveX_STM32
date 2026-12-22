@@ -1,44 +1,23 @@
 /**
  * @file    main.c
- * @brief   FedVibroSense — STM32F405 Federated Learning Vibration Client
+ * @brief   SensiNerveX — STM32F405 federated learning vibration node
+ * @version 2.0.1
  *
- * Application entry point and main control loop.
+ * Hardware (STM32F405RGT6, 168 MHz from 8 MHz HSE):
+ *   IMU    BMI270 on SPI1       PA4=CS PA5=SCK PA6=MISO PA7=MOSI PB0=INT1
+ *   Flash  T25S32 on SPI2       PB12=CS PB13=SCK PB14=MISO PB15=MOSI
+ *   RS-485 THVD1450 on USART1   PA9=TX PA10=RX PA8=DE,/RE  (921600)
+ *   Debug  USART2               PA2=TX PA3=RX              (115200)
+ *   LEDs   PC8=blue PC9=red
  *
- * Hardware:
- *   MCU:    STM32F405RGT6 @ 168 MHz, Cortex-M4F (WeAct Studio core board)
- *   Sensor: MPU-6050 on I2C1 (PB8=SCL, PB9=SDA)
- *   Debug:  UART2 (PA2=TX, PA3=RX) @ 115200 baud
- *   FL:     UART1 (PA9=TX, PA10=RX) @ 921600 baud
- *   SD:     SDIO 4-bit (PC8-11=D0-D3, PC12=CK, PD2=CMD) — see SDCard.h
- *   Label:  PC13 button (active low) cycles class: normal→imbalance→looseness
- *   Status: PA4/5/6 LEDs = class indicator, PA7 = training indicator
- *
- * Main loop architecture:
- *
- *   main() no longer hand-sequences each subsystem. It builds a table of
- *   AppModule_t entries in App_Init() (see AppModule.h) and the loop body
- *   is a single AppModule_TickAll() call. Registration order fixes the
- *   tick order, which mirrors the original hand-written sequence:
- *
- *     [100 Hz]  IMUSample     — MPU-6050 read → complementary filter → ring push
- *     [1 Hz]    FeatureWindow — feature vector build → NN inference →
- *                               SD log enqueue → FL sample submit
- *               FLClient      — FL FSM tick (no-op outside TRAINING/
- *                               UPLOADING/DOWNLOADING/ERROR) → SD round log
- *               DataLogger    — drains at most one queued SD row per tick
- *     [async]   UARTCommand   — label/FL/log commands from the debug UART
- *
- *   Adding a new subsystem (another sensor, a second storage backend, a
- *   wireless transport, ...) means writing one Init/Tick pair and one
- *   AppModule_Register() call in App_Init() — this loop body is done
- *   growing. See Config.h "SCALABILITY / MODULE FRAMEWORK".
- *
- *  UART label injection:
- *    Receive single byte: '0'=normal, '1'=imbalance, '2'=looseness, 'u'=upload,
- *    'l'=SD log stats, 'f'=force SD flush.
- * 
- * @author  FedVibroSense / SensiNerveX Project
- * @version 2.0.0
+ * Debug UART commands:
+ *   0 1 2  set label (normal, imbalance, looseness)
+ *   u      upload now            r  reset FL client
+ *   s      FL status             w  NN weight statistics
+ *   c      calibrate gyroscope   R  raw capture on/off
+ *   l      flash log statistics
+ *   d D I  dump LOG, DATA, IMU as CSV
+ *   E      erase flash log (confirm with y)
  */
 
 #include "main.h"
@@ -46,7 +25,9 @@
 
 #include "Config.h"
 #include "Utils.h"
-#include "MPU6050.h"
+#include "BMI270.h"
+#include "RS485.h"
+#include "StatusLED.h"
 #include "ComplementaryFilter.h"
 #include "FeatureExtractor.h"
 #include "NeuralNetwork.h"
@@ -59,13 +40,13 @@
 #include <string.h>
 
 
-I2C_HandleTypeDef  hi2c1;     
+SPI_HandleTypeDef  hspi1;
+SPI_HandleTypeDef  hspi2;
 UART_HandleTypeDef huart1;   
 UART_HandleTypeDef huart2;    
 TIM_HandleTypeDef  htim2;     
-TIM_HandleTypeDef  htim3;     
 
-static MPU6050_Handle_t   s_mpu;
+static BMI270_Handle_t    s_imu;
 
 static CF_State_t         s_cf_state;
 
@@ -73,9 +54,10 @@ static FE_State_t         s_fe;
 
 static NN_Handle_t        s_nn;
 
-static FLC_Handle_t       s_flc;
+/* CCM RAM: not zeroed at startup, cleared by FLC_Init() */
+static FLC_Handle_t       s_flc __attribute__((section(".ccmbss")));
 
-static MPU6050_Data_t     s_imu_data;
+static IMU_Data_t         s_imu_data;
 
 static CF_Output_t        s_cf_out;
 
@@ -93,19 +75,21 @@ static uint32_t s_window_count      = 0UL;
 static uint32_t s_imu_sample_count  = 0UL; 
 
 static uint8_t s_latest_pred        = CLASS_NORMAL;
-static uint32_t s_last_window_ms    = 0UL; 
+static uint32_t s_last_window_ms    = 0UL;
+static uint32_t s_last_sample_ms    = 0UL;
+static uint8_t  s_capture           = 0U;
+static uint8_t  s_erase_armed       = 0U;
 
 static void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_I2C1_Init(void);
+static void MX_SPI_Init(SPI_HandleTypeDef *hspi, SPI_TypeDef *inst, uint32_t prescaler);
 static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
-static void MX_TIM3_Init(void);
 
 static void App_Init(void);
 static void App_HandleUARTCommand(uint8_t cmd);
-static void App_UpdateLEDs(uint8_t class_idx, uint8_t training);
+static void App_ResetWindow(void);
 
 static void Mod_ImuSample_Tick(void);
 static void Mod_FeatureWindow_Tick(void);
@@ -120,90 +104,55 @@ static const AppModule_t s_mod_uart    = { .name = "UARTCommand",   .init = NULL
 
 int main(void)
 {
-    __HAL_RCC_GPIOD_CLK_ENABLE();
-    GPIO_InitTypeDef GPIO_Init = {0};
-    GPIO_Init.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    GPIO_Init.Mode = GPIO_MODE_OUTPUT_PP;
-    GPIO_Init.Pull = GPIO_NOPULL;
-    GPIO_Init.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIOD, &GPIO_Init);
-    
-    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_SET);
-    for (volatile int i = 0; i < 1000000; i++);  
-    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_RESET);
-    
     HAL_Init();
-
     SystemClock_Config();
 
     MX_GPIO_Init();
-    MX_I2C1_Init();
-    MX_USART2_UART_Init();    
-    MX_USART1_UART_Init();   
-    MX_TIM2_Init();           
-    MX_TIM3_Init();           
+    MX_SPI_Init(&hspi1, SPI1, SPI_BAUDRATEPRESCALER_16);   /* 5.25 MHz, BMI270 */
+    MX_SPI_Init(&hspi2, SPI2, SPI_BAUDRATEPRESCALER_2);    /* 21 MHz, NOR flash */
+    MX_USART2_UART_Init();
+    MX_USART1_UART_Init();
+    MX_TIM2_Init();
+
+    LED_Write(1U, 1U);
+    HAL_Delay(200U);
+    LED_Write(0U, 0U);
+
+    LOG_INF("=== SensiNerveX v%s ===", FW_VERSION);
 
     App_Init();
 
-    HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1U);
+    HAL_UART_Receive_IT(&huart2, (uint8_t *)&g_uart_rx_byte, 1U);
 
-    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_SET);   
-    HAL_Delay(100);
-    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12, GPIO_PIN_RESET); 
-    HAL_Delay(100);
-    
-    const char *test_msg = "\r\n[TEST] UART TEST MESSAGE\r\n";
-    HAL_StatusTypeDef uart_status = HAL_UART_Transmit(&huart2, (uint8_t *)test_msg, 
-                                                       strlen(test_msg), 500);
-    if (uart_status != HAL_OK) {
-        HAL_Delay(50);
-        HAL_UART_Transmit(&huart2, (uint8_t *)test_msg, strlen(test_msg), 500);
-    }
-
-    LOG_INF("=== FedVibroSense STM32F405 FL Client Started ===");
-    LOG_INF("FEATURE_VECTOR_SIZE=%u, NN=%ux%ux%u, FL_LOCAL_EPOCHS=%u",
-            FEATURE_VECTOR_SIZE, NN_INPUT_SIZE, NN_HIDDEN_SIZE, NN_OUTPUT_SIZE,
-            FL_LOCAL_EPOCHS);
     Utils_PrintMemoryStats();
-
-    /*
-     * MAIN LOOP — now driven entirely by the AppModule table built in
-     * App_Init(). Each iteration is one AppModule_TickAll() call, which
-     * runs every registered module's Tick() in registration order:
-     *
-     *   [100 Hz]  IMUSample     — IMU read → CF update → ring push
-     *   [1 Hz]    FeatureWindow — feature vector build → inference → FL submit
-     *             FLClient      — FL FSM tick (only does work in non-idle states)
-     *             DataLogger    — drains at most one queued SD row per call
-     *   [async]   UARTCommand   — label/FL/log commands from the debug UART
-     *
-     * See AppModule.h for why this replaced the previous hand-written
-     * sequence, and Config.h "SCALABILITY / MODULE FRAMEWORK" for how to
-     * add a new subsystem without touching this loop again.
-     */
     LOG_INF("App: %u modules registered, entering main loop", AppModule_Count());
+
+    s_last_sample_ms = Utils_GetMillis();
 
     while (1) {
         AppModule_TickAll();
+        LED_Update(Utils_GetMillis());
     }
-    /* unreachable */
-    return 0;
 }
 
 static void Mod_ImuSample_Tick(void)
 {
     if (!g_sample_flag) {
+        if ((int32_t)(Utils_GetMillis() - s_last_sample_ms) > (int32_t)IMU_TIMEOUT_MS) {
+            LOG_ERR("IMU: no data-ready on INT1 (PB0)");
+            s_last_sample_ms = Utils_GetMillis() + 1000U;
+        }
         return;
     }
     g_sample_flag = 0U;
 
     uint32_t t_start = Utils_GetMicros();
 
-    MPU6050_Status_t imu_ret = MPU6050_ReadScaled(&s_mpu, &s_imu_data);
-    if (imu_ret != MPU6050_OK) {
+    if (BMI270_Read(&s_imu, &s_imu_data) != BMI270_OK) {
         LOG_ERR("IMU read fail at window_cnt=%lu", s_window_count);
         return;
     }
+    s_last_sample_ms = Utils_GetMillis();
 
     CF_Update(&s_cf_state, &s_imu_data, &s_cf_out);
 
@@ -216,9 +165,8 @@ static void Mod_ImuSample_Tick(void)
                          s_imu_data.gx, s_imu_data.gy, s_imu_data.gz,
                          s_current_label, s_latest_pred);
 
-    uint32_t t_imu_us = Utils_ElapsedMicros(t_start);
     LOG_VRB("IMU+CF+Push: %lu µs | pitch=%.2f roll=%.2f",
-            t_imu_us,
+            Utils_ElapsedMicros(t_start),
             (double)s_cf_out.pitch,
             (double)s_cf_out.roll);
 }
@@ -258,18 +206,15 @@ static void Mod_FeatureWindow_Tick(void)
             (double)s_nn.a2[CLASS_LOOSENESS],
             t_feat_us, t_infer_us);
 
-    App_UpdateLEDs(pred, 0U);
+    LED_SetClass(pred);
 
     DataLogger_LogWindow(s_window_count, now_ms,
                           s_cf_out.pitch, s_cf_out.roll, pred,
-                          s_nn.a2[CLASS_NORMAL], s_nn.a2[CLASS_IMBALANCE],
-                          s_nn.a2[CLASS_LOOSENESS], s_current_label);
+                          s_nn.a2, s_current_label);
 
     DataLogger_LogRawWindow(s_window_count, now_ms,
                              s_current_label, pred,
-                             s_nn.a2[CLASS_NORMAL], s_nn.a2[CLASS_IMBALANCE],
-                             s_nn.a2[CLASS_LOOSENESS],
-                             s_feature_vec, FEATURE_VECTOR_SIZE);
+                             s_nn.a2, s_feature_vec);
 
     if (s_flc.state == FLC_STATE_IDLE ||
         s_flc.state == FLC_STATE_COLLECTING) {
@@ -297,9 +242,16 @@ static void Mod_FLC_Tick(void)
 
     uint32_t round_before = s_flc.round_count;
 
-    App_UpdateLEDs(s_current_label, 1U);   
+    uint32_t t0 = Utils_GetMillis();
+
+    LED_SetBusy(1U);
     FLC_Tick(&s_flc);
-    App_UpdateLEDs(s_current_label, 0U);
+    LED_SetBusy(0U);
+
+    /* A long transfer leaves a gap in the sample stream */
+    if (Utils_GetMillis() - t0 > 100U) {
+        App_ResetWindow();
+    }
 
     if (s_flc.round_count != round_before) {
         DataLogger_LogFLRound(s_flc.round_count, Utils_GetMillis(),
@@ -315,65 +267,66 @@ static void Mod_UartCommand_Tick(void)
     }
     g_uart_rx_ready = 0U;
     App_HandleUARTCommand(g_uart_rx_byte);
-    HAL_UART_Receive_IT(&huart2, &g_uart_rx_byte, 1U);
+    HAL_UART_Receive_IT(&huart2, (uint8_t *)&g_uart_rx_byte, 1U);
+}
+
+static void App_ResetWindow(void)
+{
+    CF_Init(&s_cf_state);
+    FE_Init(&s_fe);
+    s_last_window_ms = Utils_GetMillis();
+    s_last_sample_ms = s_last_window_ms;
 }
 
 static void App_Init(void)
 {
     Utils_TimerInit();
-
-    HAL_TIM_Base_Start_IT(&htim3);
-
     Utils_SeedRNG(0xABCD1234UL);
 
     NN_Init(&s_nn);
-
     FLC_Init(&s_flc, &s_nn, &huart1);
-
     CF_Init(&s_cf_state);
-
     FE_Init(&s_fe);
 
-    MPU6050_Status_t mpu_ret = MPU6050_Init(&s_mpu, &hi2c1);
-    if (mpu_ret != MPU6050_OK) {
-        LOG_ERR("MPU6050 init FAILED (code %u) — check I2C wiring", mpu_ret);
+    DataLogger_Init(&hspi2);
+
+    BMI270_Status_t imu_ret = BMI270_Init(&s_imu, &hspi1);
+    if (imu_ret != BMI270_OK) {
+        LOG_ERR("BMI270 init FAILED (code %u), check SPI1 wiring", imu_ret);
         while (1) {
-            HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_14);  
-            HAL_Delay(100U);
+            LED_Write(0U, 1U);
+            HAL_Delay(80U);
+            LED_Write(0U, 0U);
+            HAL_Delay(80U);
         }
     }
-
-    /* Skip blocking gyro calibration for now so the main loop can run */
-    LOG_INF("MPU6050 calibration skipped (temporary)");
 
     AppModule_Register(&s_mod_imu);
     AppModule_Register(&s_mod_feature);
     AppModule_Register(&s_mod_flc);
-    AppModule_Register(&g_datalogger_module);   
     AppModule_Register(&s_mod_uart);
+    AppModule_InitAll();
 
-    AppModule_InitAll();   
-
-    LOG_INF("App_Init complete. Waiting for IMU data...");
+    LOG_INF("App_Init complete");
 }
-
-/* 
- * UART COMMAND HANDLER
- *
- * Commands (single ASCII byte via debug UART):
- *   '0' — set label = CLASS_NORMAL
- *   '1' — set label = CLASS_IMBALANCE
- *   '2' — set label = CLASS_LOOSENESS
- *   'u' — trigger immediate FL upload
- *   'r' — reset FL client
- *   's' — print status
- *   'w' — print NN weight statistics
- *   'l' — print SD data-logger statistics (rows written/dropped, errors)
- *   'f' — force an immediate SD flush (f_sync) of the open log file
- */
 
 static void App_HandleUARTCommand(uint8_t cmd)
 {
+    if (cmd == '\r' || cmd == '\n') {
+        return;
+    }
+    if (s_erase_armed) {
+        s_erase_armed = 0U;
+        if (cmd == 'y') {
+            DataLogger_Erase();
+            s_capture = 0U;
+            App_ResetWindow();
+        } else {
+            LOG_INF("Erase cancelled");
+        }
+        return;
+    }
+
     switch (cmd) {
         case '0':
             s_current_label = CLASS_NORMAL;
@@ -399,21 +352,38 @@ static void App_HandleUARTCommand(uint8_t cmd)
         case 'w':
             NN_PrintWeightStats(&s_nn);
             break;
+        case 'c':
+            LOG_INF("Calibrating, keep the board still...");
+            if (BMI270_Calibrate(&s_imu) != BMI270_OK) {
+                LOG_ERR("Calibration failed");
+            }
+            App_ResetWindow();
+            break;
+        case 'R':
+            s_capture = !s_capture;
+            DataLogger_SetCapture(s_capture);
+            LOG_INF("Raw capture %s", s_capture ? "ON" : "OFF");
+            break;
         case 'l': {
             DataLogger_Stats_t st;
             DataLogger_GetStats(&st);
-            LOG_INF("SD LOG:  mounted=%u written=%lu dropped=%lu write_err=%lu",
-                    st.log_mounted, st.log_rows_written, st.log_rows_dropped, st.log_write_errors);
-            LOG_INF("SD DATA: mounted=%u written=%lu write_err=%lu",
-                    st.data_mounted, st.data_rows_written, st.data_write_errors);
-            LOG_INF("SD IMU:  mounted=%u written=%lu dropped=%lu write_err=%lu remounts=%lu",
-                    st.imu_mounted, st.imu_rows_written, st.imu_rows_dropped, st.imu_write_errors,
-                    st.remount_count);
+            LOG_INF("Flash: ready=%u session=%u capture=%u dropped=%lu errors=%lu",
+                    st.ready, st.session, st.capture, st.dropped, st.write_errors);
+            LOG_INF("  LOG %lu/%lu  DATA %lu/%lu  IMU %lu/%lu",
+                    st.used[DLOG_LOG], st.capacity[DLOG_LOG],
+                    st.used[DLOG_DATA], st.capacity[DLOG_DATA],
+                    st.used[DLOG_IMU], st.capacity[DLOG_IMU]);
             break;
         }
-        case 'f':
-            DataLogger_Flush();
-            LOG_INF("SD Log: forced flush complete");
+        case 'd':
+        case 'D':
+        case 'I':
+            DataLogger_Dump(cmd == 'd' ? DLOG_LOG : (cmd == 'D' ? DLOG_DATA : DLOG_IMU));
+            App_ResetWindow();
+            break;
+        case 'E':
+            s_erase_armed = 1U;
+            LOG_INF("Send 'y' to erase the flash log, any other key cancels");
             break;
         default:
             LOG_VRB("Unknown cmd: 0x%02X", cmd);
@@ -421,31 +391,12 @@ static void App_HandleUARTCommand(uint8_t cmd)
     }
 }
 
-/* 
- * LED STATUS OUTPUT
- *
- * STM32F405 Discovery LEDs on PA4/5/6/7:
- *   PA4 Green  = CLASS_NORMAL
- *   PA5 Orange = CLASS_IMBALANCE
- *   PA6 Red    = CLASS_LOOSENESS
- *   PA7 Blue   = Training/FL active
- */
-
-static void App_UpdateLEDs(uint8_t class_idx, uint8_t training)
-{
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, (class_idx == CLASS_NORMAL)    ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, (class_idx == CLASS_IMBALANCE) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_6, (class_idx == CLASS_LOOSENESS) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, training ? GPIO_PIN_SET : GPIO_PIN_RESET);
-}
-
 /**
- * @brief  TIM3 Period Elapsed callback — fires at 100 Hz.
- *         Sets g_sample_flag for the main loop.
+ * @brief  BMI270 data-ready on PB0 (INT1) paces sampling at 100 Hz.
  */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-    if (htim->Instance == TIM3) {
+    if (GPIO_Pin == BMI_INT_PIN) {
         g_sample_flag = 1U;
     }
 }
@@ -461,14 +412,10 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     }
 }
 
-/**
- * @brief  MPU-6050 data-ready EXTI callback (PA0 pin).
- *         Delegates to driver ISR handler.
- */
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (GPIO_Pin == GPIO_PIN_0) {
-        MPU6050_DataReadyISR(&s_mpu);
+    if (huart->Instance == USART2) {
+        HAL_UART_Receive_IT(&huart2, (uint8_t *)&g_uart_rx_byte, 1U);
     }
 }
 
@@ -520,18 +467,21 @@ static void SystemClock_Config(void)
     HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_5);
 }
 
-static void MX_I2C1_Init(void)
+static void MX_SPI_Init(SPI_HandleTypeDef *hspi, SPI_TypeDef *inst, uint32_t prescaler)
 {
-    hi2c1.Instance             = I2C1;
-    hi2c1.Init.ClockSpeed      = 400000U;   
-    hi2c1.Init.DutyCycle       = I2C_DUTYCYCLE_2;
-    hi2c1.Init.OwnAddress1     = 0U;
-    hi2c1.Init.AddressingMode  = I2C_ADDRESSINGMODE_7BIT;
-    hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-    hi2c1.Init.OwnAddress2     = 0U;
-    hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-    hi2c1.Init.NoStretchMode   = I2C_NOSTRETCH_DISABLE;
-    HAL_I2C_Init(&hi2c1);
+    hspi->Instance               = inst;
+    hspi->Init.Mode              = SPI_MODE_MASTER;
+    hspi->Init.Direction         = SPI_DIRECTION_2LINES;
+    hspi->Init.DataSize          = SPI_DATASIZE_8BIT;
+    hspi->Init.CLKPolarity       = SPI_POLARITY_LOW;    /* mode 0 */
+    hspi->Init.CLKPhase          = SPI_PHASE_1EDGE;
+    hspi->Init.NSS               = SPI_NSS_SOFT;
+    hspi->Init.BaudRatePrescaler = prescaler;
+    hspi->Init.FirstBit          = SPI_FIRSTBIT_MSB;
+    hspi->Init.TIMode            = SPI_TIMODE_DISABLE;
+    hspi->Init.CRCCalculation    = SPI_CRCCALCULATION_DISABLE;
+    hspi->Init.CRCPolynomial     = 7U;
+    HAL_SPI_Init(hspi);
 }
 
 static void MX_USART1_UART_Init(void)
@@ -574,59 +524,36 @@ static void MX_TIM2_Init(void)
     HAL_TIM_Base_Init(&htim2);
 }
 
-static void MX_TIM3_Init(void)
-{
-    /* TIM3: 100 Hz periodic interrupt
-     * APB1 timer clock = 84 MHz
-     * Prescaler = 839, Period = 999:
-     *   Freq = 84 MHz / (840 × 1000) = 100 Hz exactly */
-    htim3.Instance               = TIM3;
-    htim3.Init.Prescaler         = 839U;
-    htim3.Init.CounterMode       = TIM_COUNTERMODE_UP;
-    htim3.Init.Period            = 999U;
-    htim3.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
-    HAL_TIM_Base_Init(&htim3);
-    HAL_NVIC_SetPriority(TIM3_IRQn, 1U, 0U);
-    HAL_NVIC_EnableIRQ(TIM3_IRQn);
-}
-
 static void MX_GPIO_Init(void)
 {
-    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitTypeDef g = {0};
 
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
-    __HAL_RCC_GPIOD_CLK_ENABLE();
+    __HAL_RCC_GPIOH_CLK_ENABLE();
 
-    /* PD12/13/14/15 — LEDs (output push-pull) */
-    GPIO_InitStruct.Pin   = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
-    GPIO_InitStruct.Pull  = GPIO_NOPULL;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
-    /* Start with all LEDs off */
-    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15,
-                      GPIO_PIN_RESET);
+    /* Safe idle levels before the pins become outputs */
+    HAL_GPIO_WritePin(BMI_CS_PORT, BMI_CS_PIN, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(NOR_CS_PORT, NOR_CS_PIN, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(RS485_DE_PORT, RS485_DE_PIN, GPIO_PIN_RESET);
+    LED_Write(0U, 0U);
 
-    /* PA0 — MPU-6050 INT pin (EXTI, falling edge, active low) */
-    GPIO_InitStruct.Pin  = GPIO_PIN_0;
-    GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
-    GPIO_InitStruct.Pull = GPIO_PULLUP;
-    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    g.Mode  = GPIO_MODE_OUTPUT_PP;
+    g.Pull  = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+
+    g.Pin = BMI_CS_PIN | RS485_DE_PIN;
+    HAL_GPIO_Init(GPIOA, &g);
+    g.Pin = NOR_CS_PIN;
+    HAL_GPIO_Init(NOR_CS_PORT, &g);
+    g.Pin = LED_BLUE_PIN | LED_RED_PIN;
+    HAL_GPIO_Init(LED_PORT, &g);
+
+    g.Pin  = BMI_INT_PIN;
+    g.Mode = GPIO_MODE_IT_RISING;
+    g.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(BMI_INT_PORT, &g);
     HAL_NVIC_SetPriority(EXTI0_IRQn, 2U, 0U);
     HAL_NVIC_EnableIRQ(EXTI0_IRQn);
-
-    /* PC13 — User button (label cycle, active low on Nucleo) */
-    GPIO_InitStruct.Pin  = GPIO_PIN_13;
-    GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
-    HAL_NVIC_SetPriority(EXTI15_10_IRQn, 3U, 0U);
-    HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
-
-    /* Note: I2C1 (PB8/PB9) and UART1/2 GPIO alt-function init
-     * is handled by HAL_I2C_MspInit() and HAL_UART_MspInit()
-     * in stm32f4xx_hal_msp.c (auto-generated by CubeMX) */
 }

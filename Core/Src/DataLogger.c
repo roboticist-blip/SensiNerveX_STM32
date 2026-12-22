@@ -1,533 +1,339 @@
 /**
  * @file    DataLogger.c
- * @brief   DataLogger implementation. See DataLogger.h for the three-file
- *          design rationale, and AppModule.h for the AppModule_t wiring.
+ * @brief   NOR flash record logger. See DataLogger.h for the layout.
+ * @version 2.0.1
  */
-
 #include "DataLogger.h"
+#include "NorFlash.h"
 #include "Utils.h"
 #include <string.h>
 #include <stdio.h>
+#include <stddef.h>
 
-#if (SD_LOGGING_ENABLE)
+#define REC_MAGIC    0xA5U
+#define HDR_SIZE     32U
+#define DATA_SIZE    2048U
+#define FEAT_BYTES   (FEATURE_VECTOR_SIZE * sizeof(float))
 
-#include "ff.h"   /* FatFs core — added separately, see ffconf.h header comment */
+/* Common 32-byte record. The fields a, b and q depend on the type:
+ *   'W' window : a=pitch  b=roll           q=probabilities x 10000
+ *   'F' round  : a=loss   b=total samples
+ *   'D' feature: q=probabilities x 10000, q[3]=CRC of the feature block
+ *   'I' imu    : raw[] = ax,ay,az,gx,gy,gz in sensor counts                */
+typedef struct {
+    uint8_t  magic, type, flag, label;
+    uint32_t seq;
+    uint32_t time;
+    union {
+        struct { float a; uint32_t b; uint16_t q[4]; } v;
+        int16_t raw[8];
+    } u;
+    uint16_t session;
+    uint16_t crc;
+} Record_t;
+
+_Static_assert(sizeof(Record_t) == HDR_SIZE, "record must be 32 bytes");
+_Static_assert(HDR_SIZE + FEAT_BYTES <= DATA_SIZE, "feature record too large");
 
 typedef struct {
-    char    text[SD_LOG_MAX_ROW_LEN];
-    uint8_t len;
-} DLog_Row_t;
+    uint32_t base, size, rec, count;
+    uint8_t  usable;
+} Region_t;
 
-typedef struct {
-    FIL         file;
-    uint8_t     open;
-    DLog_Row_t *queue;      
-    uint8_t     depth;
-    volatile uint8_t head;  
-    volatile uint8_t tail;  
-    volatile uint8_t count;
-    uint32_t    rows_written;
-    uint32_t    rows_dropped;
-    uint32_t    write_errors;
-    const char *dir;
-    const char *prefix;
-} QueuedFile_t;
-
-static DLog_Row_t s_log_queue_buf[SD_LOG_QUEUE_DEPTH];
-static DLog_Row_t s_imu_queue_buf[SD_IMU_QUEUE_DEPTH];
-
-static QueuedFile_t s_log_qf = {
-    .queue = s_log_queue_buf, .depth = SD_LOG_QUEUE_DEPTH,
-    .dir = SD_LOG_DIR, .prefix = SD_LOG_FILE_PREFIX,
-};
-static QueuedFile_t s_imu_qf = {
-    .queue = s_imu_queue_buf, .depth = SD_IMU_QUEUE_DEPTH,
-    .dir = SD_IMU_DIR, .prefix = SD_IMU_FILE_PREFIX,
+static Region_t s_reg[DLOG_REGIONS] = {
+    { .base = 0x000000U, .size = 0x200000U, .rec = HDR_SIZE  },
+    { .base = 0x200000U, .size = 0x100000U, .rec = DATA_SIZE },
+    { .base = 0x300000U, .size = 0x100000U, .rec = HDR_SIZE  },
 };
 
-static uint8_t QF_Enqueue(QueuedFile_t *qf, const char *text, int len)
+static uint8_t  s_ready, s_capture;
+static uint16_t s_session = 1U;
+static uint32_t s_dropped, s_errors;
+static uint8_t  s_buf[DATA_SIZE] __attribute__((aligned(4)));
+
+static uint32_t capacity(const Region_t *r) { return r->size / r->rec; }
+
+static uint8_t is_blank(const uint8_t *p, uint32_t n)
 {
-    if (qf->count >= qf->depth) {
-        qf->rows_dropped++;
-        return 0U;
+    while (n--) {
+        if (*p++ != 0xFFU) return 0U;
     }
-    if (len < 0) len = 0;
-    if ((uint32_t)len >= SD_LOG_MAX_ROW_LEN) len = (int)SD_LOG_MAX_ROW_LEN - 1;
-
-    DLog_Row_t *slot = &qf->queue[qf->head];
-    memcpy(slot->text, text, (size_t)len);
-    slot->text[len] = '\0';
-    slot->len = (uint8_t)len;
-
-    qf->head = (uint8_t)((qf->head + 1U) % qf->depth);
-    qf->count++;
     return 1U;
 }
 
-/**
- * @brief  Drain at most one row to the SD card.
- * @return 1 if a write failed (caller should trigger a full remount —
- *         the failure almost certainly isn't specific to this file,
- *         since all files share one physical card/filesystem), else 0.
- */
-static uint8_t QF_DrainOne(QueuedFile_t *qf)
+static uint16_t record_crc(const Record_t *r)
 {
-    if (!qf->open || qf->count == 0U) return 0U;
+    return Utils_CRC16((const uint8_t *)r, offsetof(Record_t, crc));
+}
 
-    DLog_Row_t *slot = &qf->queue[qf->tail];
-    UINT written = 0U;
-    FRESULT fr = f_write(&qf->file, slot->text, slot->len, &written);
+static uint8_t read_record(const Region_t *r, uint32_t idx, Record_t *out)
+{
+    return NOR_Read(r->base + idx * r->rec, out, HDR_SIZE);
+}
 
-    if (fr != FR_OK || written != slot->len) {
-        LOG_ERR("DataLogger: %s/%s write failed (FRESULT=%d)", qf->dir, qf->prefix, (int)fr);
-        qf->write_errors++;
-        return 1U;
+/* Records are contiguous from the region start: binary search the first blank */
+static void scan_region(Region_t *r)
+{
+    Record_t rec;
+    uint32_t lo = 0U, hi = capacity(r);
+
+    r->usable = 0U;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2U;
+        if (!read_record(r, mid, &rec)) return;
+        if (is_blank((const uint8_t *)&rec, HDR_SIZE)) hi = mid;
+        else                                           lo = mid + 1U;
     }
+    r->count = lo;
 
-    qf->rows_written++;
-    qf->tail  = (uint8_t)((qf->tail + 1U) % qf->depth);
-    qf->count--;
-    return 0U;
-}
-static FATFS               s_fatfs;
-static uint8_t             s_mounted        = 0U;   
-static uint32_t            s_last_flush_ms  = 0U;
-
-static FIL                 s_data_file;
-static uint8_t             s_data_file_open = 0U;
-static uint32_t            s_data_rows_written = 0U;
-static uint32_t            s_data_write_errors = 0U;
-
-static uint32_t            s_remount_count  = 0U;
-
-static void DataLogger_ModuleInit(void);
-static void DataLogger_ModuleTick(void);
-static uint8_t DataLogger_Mount(void);
-static uint8_t DataLogger_OpenIndexedFile(const char *dir, const char *prefix, FIL *file);
-static void DataLogger_WriteLogHeader(void);
-static void DataLogger_WriteDataHeader(void);
-static void DataLogger_WriteImuHeader(void);
-
-AppModule_t g_datalogger_module = {
-    .name = "DataLogger",
-    .init = DataLogger_ModuleInit,
-    .tick = DataLogger_ModuleTick,
-};
-
-static uint8_t DataLogger_Mount(void)
-{
-    FRESULT fr = f_mount(&s_fatfs, "", 1);   /* 1 = mount now, not lazily */
-
-    if (fr == FR_NO_FILESYSTEM) {
-        LOG_ERR("DataLogger: no FAT filesystem found on card — formatting");
-
-        static uint8_t s_mkfs_work[512];   
-
-        FRESULT mkfs_fr = f_mkfs("", FM_FAT, 0, s_mkfs_work, sizeof(s_mkfs_work));
-        if (mkfs_fr != FR_OK) {
-            LOG_ERR("DataLogger: f_mkfs failed (FRESULT=%d) — card may be faulty/write-protected",
-                     (int)mkfs_fr);
-            return 0U;
-        }
-
-        LOG_INF("DataLogger: format complete, remounting");
-        fr = f_mount(&s_fatfs, "", 1);
-    }
-
-    if (fr != FR_OK) {
-        LOG_ERR("DataLogger: f_mount failed (FRESULT=%d)", (int)fr);
-        return 0U;
-    }
-
-    const char *dirs[3] = { SD_LOG_DIR, SD_DATA_DIR, SD_IMU_DIR };
-    for (uint8_t i = 0U; i < 3U; i++) {
-        fr = f_mkdir(dirs[i]);
-        if (fr != FR_OK && fr != FR_EXIST) {
-            LOG_ERR("DataLogger: f_mkdir(%s) failed (FRESULT=%d)", dirs[i], (int)fr);
-            return 0U;
-        }
-    }
-
-    s_mounted = 1U;
-    return 1U;
-}
-
-/**
- * @brief  Find the next unused PREFIXNNNNN.CSV name in dir and open it
- *         for writing (FA_CREATE_NEW — never overwrites an existing
- *         session). Header rows are written by the caller afterward,
- *         since each file needs a different header.
- */
-static uint8_t DataLogger_OpenIndexedFile(const char *dir, const char *prefix, FIL *file)
-{
-    char path[48];
-    FILINFO fno;
-
-    for (uint32_t idx = 1U; idx <= 99999U; idx++) {
-        snprintf(path, sizeof(path), "%s/%s%05lu.CSV", dir, prefix, idx);
-        FRESULT fr = f_stat(path, &fno);
-        if (fr == FR_NO_FILE) {
-            fr = f_open(file, path, FA_WRITE | FA_CREATE_NEW);
-            if (fr != FR_OK) {
-                LOG_ERR("DataLogger: f_open(%s) failed (FRESULT=%d)", path, (int)fr);
-                return 0U;
-            }
-            LOG_INF("DataLogger: session file %s opened", path);
-            return 1U;
-        }
-    }
-
-    LOG_ERR("DataLogger: no free session filename in %s (99999 exhausted)", dir);
-    return 0U;
-}
-
-static void DataLogger_WriteLogHeader(void)
-{
-    char meta[SD_LOG_MAX_ROW_LEN];
-    UINT written = 0U;
-    int n;
-
-    n = snprintf(meta, sizeof(meta), "# FedVibroSense STM32F405 run metadata\r\n");
-    f_write(&s_log_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "# nn_input=%u nn_hidden=%u nn_output=%u\r\n",
-                 (unsigned)NN_INPUT_SIZE, (unsigned)NN_HIDDEN_SIZE, (unsigned)NN_OUTPUT_SIZE);
-    f_write(&s_log_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "# feature_vector_size=%u sample_rate_hz=%u feature_window_s=%u\r\n",
-                 (unsigned)FEATURE_VECTOR_SIZE, (unsigned)IMU_SAMPLE_RATE_HZ,
-                 (unsigned)FEATURE_WINDOW_SECONDS);
-    f_write(&s_log_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "# nn_learning_rate=%.6f fl_local_epochs=%u fl_standalone=%u\r\n",
-                 (double)NN_LEARNING_RATE, (unsigned)FL_LOCAL_EPOCHS, (unsigned)FL_STANDALONE_MODE);
-    f_write(&s_log_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta),
-                 "type,seq_or_round,millis,pitch_or_loss,roll_or_samples,"
-                 "pred_or_srv,p_normal,p_imbalance,p_looseness,label\r\n");
-    f_write(&s_log_qf.file, meta, (UINT)n, &written);
-
-    f_sync(&s_log_qf.file);
-}
-
-static void DataLogger_WriteDataHeader(void)
-{
-    char header[64];
-    char field[16];
-    UINT written = 0U;
-    int n;
-
-    n = snprintf(header, sizeof(header), "seq,millis,label,pred,p_normal,p_imbalance,p_looseness");
-    f_write(&s_data_file, header, (UINT)n, &written);
-
-    for (uint16_t i = 0U; i < FEATURE_VECTOR_SIZE; i++) {
-        n = snprintf(field, sizeof(field), ",f%u", (unsigned)i);
-        f_write(&s_data_file, field, (UINT)n, &written);
-    }
-
-    f_write(&s_data_file, "\r\n", 2U, &written);
-    f_sync(&s_data_file);
-}
-
-static void DataLogger_WriteImuHeader(void)
-{
-    char meta[SD_LOG_MAX_ROW_LEN];
-    UINT written = 0U;
-    int n;
-
-    n = snprintf(meta, sizeof(meta), "# Raw IMU stream, sample_rate_hz=%u\r\n",
-                 (unsigned)IMU_SAMPLE_RATE_HZ);
-    f_write(&s_imu_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "# units: ax,ay,az [m/s^2] gx,gy,gz [deg/s, bias-compensated]\r\n");
-    f_write(&s_imu_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "# label = ground truth at capture time\r\n");
-    f_write(&s_imu_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "# pred = most recent window prediction, updated once per "
-                                      "second, NOT per row\r\n");
-    f_write(&s_imu_qf.file, meta, (UINT)n, &written);
-
-    n = snprintf(meta, sizeof(meta), "seq,micros,ax,ay,az,gx,gy,gz,label,pred\r\n");
-    f_write(&s_imu_qf.file, meta, (UINT)n, &written);
-
-    f_sync(&s_imu_qf.file);
-}
-
-DataLogger_Status_t DataLogger_LogWindow(uint32_t seq, uint32_t millis,
-                                          float pitch, float roll,
-                                          uint8_t pred,
-                                          float p_normal, float p_imbalance, float p_looseness,
-                                          uint8_t label)
-{
-    if (!s_mounted || !s_log_qf.open) return DLOG_ERR_MOUNT;
-
-    char row[SD_LOG_MAX_ROW_LEN];
-    int n = snprintf(row, sizeof(row),
-        "W,%lu,%lu,%.4f,%.4f,%u,%.4f,%.4f,%.4f,%u\r\n",
-        (unsigned long)seq, (unsigned long)millis,
-        (double)pitch, (double)roll, pred,
-        (double)p_normal, (double)p_imbalance, (double)p_looseness, label);
-
-    return QF_Enqueue(&s_log_qf, row, n) ? DLOG_OK : DLOG_ERR_QUEUE_FULL;
-}
-
-DataLogger_Status_t DataLogger_LogFLRound(uint32_t round, uint32_t millis,
-                                           float mean_loss, uint32_t total_samples,
-                                           uint8_t server_connected)
-{
-    if (!s_mounted || !s_log_qf.open) return DLOG_ERR_MOUNT;
-
-    char row[SD_LOG_MAX_ROW_LEN];
-    int n = snprintf(row, sizeof(row),
-        "FL,%lu,%lu,%.6f,%lu,%u,,,,\r\n",
-        (unsigned long)round, (unsigned long)millis,
-        (double)mean_loss, (unsigned long)total_samples, server_connected);
-
-    return QF_Enqueue(&s_log_qf, row, n) ? DLOG_OK : DLOG_ERR_QUEUE_FULL;
-}
-
-DataLogger_Status_t DataLogger_LogRawIMU(uint32_t seq, uint32_t micros,
-                                          float ax, float ay, float az,
-                                          float gx, float gy, float gz,
-                                          uint8_t label, uint8_t pred)
-{
-    if (!s_mounted || !s_imu_qf.open) return DLOG_ERR_MOUNT;
-
-    char row[SD_LOG_MAX_ROW_LEN];
-    int n = snprintf(row, sizeof(row),
-        "%lu,%lu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u\r\n",
-        (unsigned long)seq, (unsigned long)micros,
-        (double)ax, (double)ay, (double)az,
-        (double)gx, (double)gy, (double)gz,
-        label, pred);
-
-    return QF_Enqueue(&s_imu_qf, row, n) ? DLOG_OK : DLOG_ERR_QUEUE_FULL;
-}
-
-/**
- * Why this one is synchronous while LogWindow()/LogFLRound()/LogRawIMU()
- * aren't:
- *
- * A full row here is seq+millis+label+pred+3 probabilities+500 floats —
- * as text, roughly 4 KB. The queue design used by LOG/IMU (fixed-size RAM
- * slots) doesn't scale to that: even a queue depth of just 2 at 4 KB/slot
- * is 8 KB, and this MCU's SRAM1 is already near its budget (see README
- * "Memory Budget"). The obvious-looking workaround — park that queue in
- * CCM RAM, which is otherwise entirely unused — doesn't actually work
- * here: HAL_SD's DMA engine cannot address CCM on the STM32F4, so a write
- * source buffer living in CCM would fail or silently corrupt, not just
- * cost RAM.
- *
- * Given that, this writes directly and blocks: seq/millis/label/pred/
- * probabilities as small individual fields, then each of the 500 feature
- * values one at a time, all through a single reused ~48-byte stack
- * buffer — no large buffer anywhere, ever. This is deliberately NOT
- * built via this old FatFs release's f_printf(): its %f is unimplemented
- * (it silently treats unrecognized format characters as literal
- * pass-through text — i.e. "%.4f" would print the literal character 'f'
- * into the file, not the float value). snprintf() from the toolchain's
- * own libc is used instead, which does support floats correctly. Fields
- * are written individually rather than combined into one snprintf call,
- * since a combined buffer's worst case (a stray NaN/FLT_MAX blowing up
- * %f's decimal expansion) isn't something to eyeball when it's this
- * cheap to just not combine them — a lesson from a real truncation bug
- * caught by the compiler while writing the header below.
- *
- * Blocking here is an acceptable tradeoff because this is only called
- * once per feature window (1 Hz in this project), not at IMU sample
- * rate (100 Hz, see DataLogger_LogRawIMU() above) — a several-millisecond
- * SD write once a second doesn't meaningfully perturb the 10 ms IMU
- * sample timing the way it would on the hot path.
- */
-DataLogger_Status_t DataLogger_LogRawWindow(uint32_t seq, uint32_t millis,
-                                             uint8_t label, uint8_t pred,
-                                             float p_normal, float p_imbalance, float p_looseness,
-                                             const float *feature_vec, uint16_t feature_len)
-{
-    if (!s_mounted || !s_data_file_open) return DLOG_ERR_MOUNT;
-    if (feature_vec == NULL) return DLOG_ERR_WRITE;
-
-    char field[48];
-    UINT written = 0U;
-    int n;
-    FRESULT fr;
-
-    n = snprintf(field, sizeof(field), "%lu,", (unsigned long)seq);
-    fr = f_write(&s_data_file, field, (UINT)n, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    n = snprintf(field, sizeof(field), "%lu,", (unsigned long)millis);
-    fr = f_write(&s_data_file, field, (UINT)n, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    n = snprintf(field, sizeof(field), "%u,%u,", label, pred);
-    fr = f_write(&s_data_file, field, (UINT)n, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    n = snprintf(field, sizeof(field), "%.6f,", (double)p_normal);
-    fr = f_write(&s_data_file, field, (UINT)n, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    n = snprintf(field, sizeof(field), "%.6f,", (double)p_imbalance);
-    fr = f_write(&s_data_file, field, (UINT)n, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    n = snprintf(field, sizeof(field), "%.6f", (double)p_looseness);
-    fr = f_write(&s_data_file, field, (UINT)n, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    for (uint16_t i = 0U; i < feature_len; i++) {
-        n = snprintf(field, sizeof(field), ",%.6f", (double)feature_vec[i]);
-        fr = f_write(&s_data_file, field, (UINT)n, &written);
-        if (fr != FR_OK) goto write_failed;
-    }
-
-    fr = f_write(&s_data_file, "\r\n", 2U, &written);
-    if (fr != FR_OK) goto write_failed;
-
-    s_data_rows_written++;
-    return DLOG_OK;
-
-write_failed:
-    LOG_ERR("DataLogger: DATA file write failed (FRESULT=%d)", (int)fr);
-    s_data_write_errors++;
-    return DLOG_ERR_WRITE;
-}
-
-void DataLogger_Flush(void)
-{
-    if (s_log_qf.open)  { f_sync(&s_log_qf.file); s_last_flush_ms = Utils_GetMillis(); }
-    if (s_imu_qf.open)  { f_sync(&s_imu_qf.file); }
-    if (s_data_file_open) { f_sync(&s_data_file); }
-}
-
-void DataLogger_GetStats(DataLogger_Stats_t *out)
-{
-    if (out == NULL) return;
-
-    out->log_rows_written  = s_log_qf.rows_written;
-    out->log_rows_dropped  = s_log_qf.rows_dropped;
-    out->log_write_errors  = s_log_qf.write_errors;
-    out->imu_rows_written  = s_imu_qf.rows_written;
-    out->imu_rows_dropped  = s_imu_qf.rows_dropped;
-    out->imu_write_errors  = s_imu_qf.write_errors;
-    out->data_rows_written = s_data_rows_written;
-    out->data_write_errors = s_data_write_errors;
-    out->remount_count     = s_remount_count;
-    out->log_mounted       = s_mounted && s_log_qf.open;
-    out->imu_mounted       = s_mounted && s_imu_qf.open;
-    out->data_mounted      = s_mounted && s_data_file_open;
-}
-
-static void DataLogger_ModuleInit(void)
-{
-    for (uint8_t attempt = 0U; attempt < SD_MOUNT_RETRY_COUNT; attempt++) {
-        if (DataLogger_Mount() &&
-            DataLogger_OpenIndexedFile(SD_LOG_DIR,  SD_LOG_FILE_PREFIX,  &s_log_qf.file) &&
-            DataLogger_OpenIndexedFile(SD_DATA_DIR, SD_DATA_FILE_PREFIX, &s_data_file) &&
-            DataLogger_OpenIndexedFile(SD_IMU_DIR,  SD_IMU_FILE_PREFIX,  &s_imu_qf.file)) {
-
-            s_log_qf.open    = 1U;
-            s_data_file_open = 1U;
-            s_imu_qf.open    = 1U;
-            DataLogger_WriteLogHeader();
-            DataLogger_WriteDataHeader();
-            DataLogger_WriteImuHeader();
-            s_last_flush_ms = Utils_GetMillis();
+    if (lo > 0U) {
+        if (!read_record(r, 0U, &rec) || rec.magic != REC_MAGIC) {
+            LOG_ERR("Flash region at 0x%06lX holds unknown data, erase with 'E'", r->base);
             return;
         }
-        LOG_ERR("DataLogger: mount/open attempt %u/%u failed, retrying...",
-                attempt + 1U, SD_MOUNT_RETRY_COUNT);
-        s_remount_count++;
-        HAL_Delay(50U);
+        if (read_record(r, lo - 1U, &rec) && rec.crc == record_crc(&rec) &&
+            rec.session >= s_session) {
+            s_session = (uint16_t)(rec.session + 1U);
+        }
     }
-    LOG_ERR("DataLogger: giving up after %u attempts — logging disabled for this boot",
-             SD_MOUNT_RETRY_COUNT);
+    r->usable = 1U;
 }
 
-static void DataLogger_ModuleTick(void)
+uint8_t DataLogger_Init(SPI_HandleTypeDef *hspi)
 {
-    if (!s_log_qf.open) return;
-
-    uint8_t log_failed = QF_DrainOne(&s_log_qf);
-    uint8_t imu_failed = QF_DrainOne(&s_imu_qf);
-
-    if (log_failed || imu_failed) {
-        s_log_qf.open     = 0U;
-        s_imu_qf.open     = 0U;
-        s_data_file_open  = 0U;
-        s_mounted         = 0U;
-        f_close(&s_log_qf.file);
-        f_close(&s_imu_qf.file);
-        f_close(&s_data_file);
-        DataLogger_ModuleInit();
-        return;
+    if (!NOR_Init(hspi)) {
+        LOG_ERR("NOR flash not detected, logging disabled");
+        return 0U;
     }
-
-    uint32_t now = Utils_GetMillis();
-    if ((now - s_last_flush_ms) >= SD_LOG_FLUSH_INTERVAL_MS) {
-        DataLogger_Flush();
+    for (uint32_t i = 0U; i < DLOG_REGIONS; i++) {
+        scan_region(&s_reg[i]);
     }
+    s_ready = 1U;
+    LOG_INF("Flash log: session %u, LOG %lu DATA %lu IMU %lu records", s_session,
+            s_reg[DLOG_LOG].count, s_reg[DLOG_DATA].count, s_reg[DLOG_IMU].count);
+    return 1U;
 }
 
-#else 
-
-static void DataLogger_ModuleInit(void) { }
-static void DataLogger_ModuleTick(void) { }
-
-AppModule_t g_datalogger_module = {
-    .name = "DataLogger(disabled)",
-    .init = DataLogger_ModuleInit,
-    .tick = DataLogger_ModuleTick,
-};
-
-DataLogger_Status_t DataLogger_LogWindow(uint32_t seq, uint32_t millis,
-                                          float pitch, float roll, uint8_t pred,
-                                          float p_normal, float p_imbalance, float p_looseness,
-                                          uint8_t label)
+/* Returns the address of the next blank slot, or 0 if the region cannot accept it */
+static uint8_t reserve(Region_t *r, uint32_t *addr)
 {
-    (void)seq; (void)millis; (void)pitch; (void)roll; (void)pred;
-    (void)p_normal; (void)p_imbalance; (void)p_looseness; (void)label;
-    return DLOG_DISABLED;
+    Record_t probe;
+
+    if (!s_ready || !r->usable || r->count >= capacity(r) ||
+        !read_record(r, r->count, &probe) ||
+        !is_blank((const uint8_t *)&probe, HDR_SIZE)) {
+        s_dropped++;
+        return 0U;
+    }
+    *addr = r->base + r->count * r->rec;
+    return 1U;
 }
 
-DataLogger_Status_t DataLogger_LogFLRound(uint32_t round, uint32_t millis,
-                                           float mean_loss, uint32_t total_samples,
-                                           uint8_t server_connected)
+static void fill_header(Record_t *h, uint8_t type, uint8_t flag, uint8_t label,
+                        uint32_t seq, uint32_t time)
 {
-    (void)round; (void)millis; (void)mean_loss; (void)total_samples; (void)server_connected;
-    return DLOG_DISABLED;
+    memset(h, 0, sizeof(*h));
+    h->magic = REC_MAGIC;
+    h->type  = type;
+    h->flag  = flag;
+    h->label = label;
+    h->seq   = seq;
+    h->time  = time;
+    h->session = s_session;
 }
 
-DataLogger_Status_t DataLogger_LogRawWindow(uint32_t seq, uint32_t millis,
-                                             uint8_t label, uint8_t pred,
-                                             float p_normal, float p_imbalance, float p_looseness,
-                                             const float *feature_vec, uint16_t feature_len)
+static void append(Region_t *r, Record_t *h)
 {
-    (void)seq; (void)millis; (void)label; (void)pred;
-    (void)p_normal; (void)p_imbalance; (void)p_looseness;
-    (void)feature_vec; (void)feature_len;
-    return DLOG_DISABLED;
+    uint32_t addr;
+
+    if (!reserve(r, &addr)) return;
+    h->crc = record_crc(h);
+    if (NOR_Program(addr, h, HDR_SIZE)) r->count++;
+    else                                s_errors++;
 }
 
-DataLogger_Status_t DataLogger_LogRawIMU(uint32_t seq, uint32_t micros,
-                                          float ax, float ay, float az,
-                                          float gx, float gy, float gz,
-                                          uint8_t label, uint8_t pred)
+static uint16_t quantize(float p)
 {
-    (void)seq; (void)micros; (void)ax; (void)ay; (void)az;
-    (void)gx; (void)gy; (void)gz; (void)label; (void)pred;
-    return DLOG_DISABLED;
+    return (uint16_t)(Utils_ClampF(p, 0.0f, 1.0f) * 10000.0f + 0.5f);
 }
 
-void DataLogger_Flush(void) { }
+void DataLogger_LogWindow(uint32_t seq, uint32_t millis, float pitch, float roll,
+                          uint8_t pred, const float prob[NN_OUTPUT_SIZE], uint8_t label)
+{
+    Record_t h;
+    fill_header(&h, 'W', pred, label, seq, millis);
+    h.u.v.a = pitch;
+    memcpy(&h.u.v.b, &roll, sizeof(roll));
+    for (uint32_t i = 0U; i < NN_OUTPUT_SIZE; i++) h.u.v.q[i] = quantize(prob[i]);
+    append(&s_reg[DLOG_LOG], &h);
+}
+
+void DataLogger_LogFLRound(uint32_t round, uint32_t millis, float mean_loss,
+                           uint32_t total_samples, uint8_t server_connected)
+{
+    Record_t h;
+    fill_header(&h, 'F', server_connected, 0U, round, millis);
+    h.u.v.a = mean_loss;
+    h.u.v.b = total_samples;
+    append(&s_reg[DLOG_LOG], &h);
+}
+
+void DataLogger_LogRawWindow(uint32_t seq, uint32_t millis, uint8_t label, uint8_t pred,
+                             const float prob[NN_OUTPUT_SIZE], const float *features)
+{
+    Region_t *r = &s_reg[DLOG_DATA];
+    Record_t h;
+    uint32_t addr;
+
+    if (!s_capture || !reserve(r, &addr)) return;
+
+    fill_header(&h, 'D', pred, label, seq, millis);
+    for (uint32_t i = 0U; i < NN_OUTPUT_SIZE; i++) h.u.v.q[i] = quantize(prob[i]);
+    h.u.v.q[3] = Utils_CRC16((const uint8_t *)features, FEAT_BYTES);
+    h.crc = record_crc(&h);
+
+    memset(s_buf, 0xFF, sizeof(s_buf));
+    memcpy(s_buf, &h, HDR_SIZE);
+    memcpy(&s_buf[HDR_SIZE], features, FEAT_BYTES);
+
+    if (NOR_Program(addr, s_buf, DATA_SIZE)) r->count++;
+    else                                     s_errors++;
+}
+
+static int16_t to_count(float v)
+{
+    return (int16_t)Utils_ClampF(v + ((v >= 0.0f) ? 0.5f : -0.5f), -32768.0f, 32767.0f);
+}
+
+void DataLogger_LogRawIMU(uint32_t seq, uint32_t micros,
+                          float ax, float ay, float az,
+                          float gx, float gy, float gz,
+                          uint8_t label, uint8_t pred)
+{
+    Record_t h;
+
+    if (!s_capture) return;
+
+    const float a = IMU_ACCEL_SENSITIVITY / GRAVITY_MSS;
+    fill_header(&h, 'I', pred, label, seq, micros);
+    h.u.raw[0] = to_count(ax * a);
+    h.u.raw[1] = to_count(ay * a);
+    h.u.raw[2] = to_count(az * a);
+    h.u.raw[3] = to_count(gx * IMU_GYRO_SENSITIVITY);
+    h.u.raw[4] = to_count(gy * IMU_GYRO_SENSITIVITY);
+    h.u.raw[5] = to_count(gz * IMU_GYRO_SENSITIVITY);
+    append(&s_reg[DLOG_IMU], &h);
+}
+
+void DataLogger_SetCapture(uint8_t on) { s_capture = on ? 1U : 0U; }
 
 void DataLogger_GetStats(DataLogger_Stats_t *out)
 {
-    if (out) memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0U; i < DLOG_REGIONS; i++) {
+        out->used[i]     = s_reg[i].count;
+        out->capacity[i] = capacity(&s_reg[i]);
+    }
+    out->dropped      = s_dropped;
+    out->write_errors = s_errors;
+    out->session      = s_session;
+    out->ready        = s_ready;
+    out->capture      = s_capture;
 }
 
-#endif /* SD_LOGGING_ENABLE */
+#define EMIT(...)                                                   \
+    do {                                                            \
+        int _n = snprintf(line, sizeof(line), __VA_ARGS__);         \
+        if (_n > 0) Utils_LogWrite(line, (uint16_t)_n);             \
+    } while (0)
+
+void DataLogger_Dump(DataLogger_Region_t region)
+{
+    static const char *const names[DLOG_REGIONS] = { "LOG", "DATA", "IMU" };
+    char line[160];
+    Record_t h;
+
+    if (!s_ready || region >= DLOG_REGIONS) return;
+    const Region_t *r = &s_reg[region];
+    uint32_t bad = 0U;
+
+    EMIT("#BEGIN %s %lu\r\n", names[region], r->count);
+    if (region == DLOG_LOG) {
+        EMIT("session,type,seq_or_round,millis,pitch_or_loss,roll_or_samples,"
+             "pred_or_srv,p_normal,p_imbalance,p_looseness,label\r\n");
+    } else if (region == DLOG_DATA) {
+        EMIT("session,seq,millis,label,pred,p_normal,p_imbalance,p_looseness");
+        for (uint32_t i = 0U; i < FEATURE_VECTOR_SIZE; i++) EMIT(",f%lu", i);
+        EMIT("\r\n");
+    } else {
+        EMIT("session,seq,micros,ax,ay,az,gx,gy,gz,label,pred\r\n");
+    }
+
+    for (uint32_t i = 0U; i < r->count; i++) {
+        if (!read_record(r, i, &h) || h.magic != REC_MAGIC || h.crc != record_crc(&h)) {
+            bad++;
+            continue;
+        }
+        double p0 = (double)h.u.v.q[0] / 10000.0;
+        double p1 = (double)h.u.v.q[1] / 10000.0;
+        double p2 = (double)h.u.v.q[2] / 10000.0;
+
+        if (h.type == 'W') {
+            float roll;
+            memcpy(&roll, &h.u.v.b, sizeof(roll));
+            EMIT("%u,W,%lu,%lu,%.4f,%.4f,%u,%.4f,%.4f,%.4f,%u\r\n", h.session, h.seq, h.time,
+                 (double)h.u.v.a, (double)roll, h.flag, p0, p1, p2, h.label);
+        } else if (h.type == 'F') {
+            EMIT("%u,FL,%lu,%lu,%.6f,%lu,%u,,,,\r\n", h.session, h.seq, h.time,
+                 (double)h.u.v.a, h.u.v.b, h.flag);
+        } else if (h.type == 'I') {
+            const double a = (double)GRAVITY_MSS / (double)IMU_ACCEL_SENSITIVITY;
+            const double g = 1.0 / (double)IMU_GYRO_SENSITIVITY;
+            EMIT("%u,%lu,%lu,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%u,%u\r\n", h.session, h.seq, h.time,
+                 h.u.raw[0] * a, h.u.raw[1] * a, h.u.raw[2] * a,
+                 h.u.raw[3] * g, h.u.raw[4] * g, h.u.raw[5] * g, h.label, h.flag);
+        } else if (h.type == 'D') {
+            if (!NOR_Read(r->base + i * r->rec + HDR_SIZE, s_buf, FEAT_BYTES) ||
+                Utils_CRC16(s_buf, FEAT_BYTES) != h.u.v.q[3]) {
+                bad++;
+                continue;
+            }
+            const float *f = (const float *)(const void *)s_buf;
+            EMIT("%u,%lu,%lu,%u,%u,%.4f,%.4f,%.4f", h.session, h.seq, h.time,
+                 h.label, h.flag, p0, p1, p2);
+            for (uint32_t k = 0U; k < FEATURE_VECTOR_SIZE; k++) EMIT(",%.6f", (double)f[k]);
+            EMIT("\r\n");
+        }
+    }
+    EMIT("#END %s bad=%lu\r\n", names[region], bad);
+}
+
+void DataLogger_Erase(void)
+{
+    if (!s_ready) return;
+    s_capture = 0U;
+    LOG_INF("Erasing flash log, do not remove power...");
+
+    for (uint32_t i = 0U; i < DLOG_REGIONS; i++) {
+        Region_t *r = &s_reg[i];
+        uint8_t ok = 1U;
+
+        /* Back to front, so an interrupted erase leaves a valid prefix */
+        for (uint32_t blk = r->size / NOR_BLOCK_SIZE; blk > 0U && ok; blk--) {
+            uint32_t addr = r->base + (blk - 1U) * NOR_BLOCK_SIZE;
+            uint8_t blank = 1U;
+            for (uint32_t off = 0U; off < NOR_BLOCK_SIZE && blank && ok; off += DATA_SIZE) {
+                ok = NOR_Read(addr + off, s_buf, DATA_SIZE);
+                blank = is_blank(s_buf, DATA_SIZE);
+            }
+            if (ok && !blank) {
+                ok = NOR_EraseBlock64K(addr) && NOR_WaitReady(NOR_ERASE_TIMEOUT_MS);
+            }
+        }
+        r->usable = ok;
+        if (ok) r->count = 0U;
+        else    s_errors++;
+    }
+    s_session = 1U;
+    s_dropped = 0U;
+    LOG_INF("Flash erase finished");
+}

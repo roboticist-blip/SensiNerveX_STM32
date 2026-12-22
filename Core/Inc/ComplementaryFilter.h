@@ -19,7 +19,7 @@
  *  - Sufficient for vibration feature extraction (absolute accuracy < 1°)
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #ifndef COMPLEMENTARYFILTER_H
@@ -27,7 +27,7 @@
 
 #include <stdint.h>
 #include "Config.h"
-#include "MPU6050.h"
+#include "BMI270.h"
 
 /**
  * @brief Complementary filter state (one instance per IMU axis pair).
@@ -77,10 +77,10 @@ void CF_Reset(CF_State_t *state);
  * Execution is O(1) with fixed FPU operations; no dynamic allocation.
  *
  * @param  state   Filter state (updated in-place)
- * @param  imu     Scaled IMU sample from MPU6050_ReadScaled()
+ * @param  imu     Scaled IMU sample from BMI270_Read()
  * @param  out     Filtered output written here
  */
-void CF_Update(CF_State_t *state, const MPU6050_Data_t *imu, CF_Output_t *out);
+void CF_Update(CF_State_t *state, const IMU_Data_t *imu, CF_Output_t *out);
 
 /**
  * @brief  Compute pitch angle from accelerometer [°].

@@ -33,7 +33,7 @@
  *    - Gradient clipping to NN_GRAD_CLIP prevents exploding gradients
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #include "NeuralNetwork.h"

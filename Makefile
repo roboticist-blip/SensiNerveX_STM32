@@ -43,20 +43,22 @@ MCU_FLAGS := \
 DEFS := \
     -DSTM32F405xx            \
     -DUSE_HAL_DRIVER         \
-    -DARM_MATH_CM4           \
-
+    -DARM_MATH_CM4
 
 INC := \
-    -ICore/Inc                                              \
+    -ICore/Inc \
     -IDrivers/STM32F4xx_HAL_Driver/Inc                     \
     -IDrivers/STM32F4xx_HAL_Driver/Inc/Legacy               \
     -IDrivers/CMSIS/Device/ST/STM32F4xx/Include             \
-    -IDrivers/CMSIS/Include                                 \
-    -IMiddlewares/Third_Party/FatFs/src
+    -IDrivers/CMSIS/Include
 
 CUSTOM_SRCS := \
     Core/Src/main.c              \
-    Core/Src/MPU6050.c           \
+    Core/Src/BMI270.c \
+    Core/Src/bmi270_config.c \
+    Core/Src/NorFlash.c \
+    Core/Src/RS485.c \
+    Core/Src/StatusLED.c \
     Core/Src/ComplementaryFilter.c \
     Core/Src/FeatureExtractor.c  \
     Core/Src/NeuralNetwork.c     \
@@ -64,13 +66,7 @@ CUSTOM_SRCS := \
     Core/Src/FederatedClient.c   \
     Core/Src/Utils.c             \
     Core/Src/AppModule.c         \
-    Core/Src/SDCard.c            \
-    Core/Src/diskio.c            \
     Core/Src/DataLogger.c
-FATFS_SRCS := \
-    Middlewares/Third_Party/FatFs/src/ff.c        \
-    Middlewares/Third_Party/FatFs/src/ffunicode.c
-
 HAL_SRCS := \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal.c             \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_cortex.c      \
@@ -78,16 +74,14 @@ HAL_SRCS := \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_rcc_ex.c      \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_gpio.c        \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_uart.c        \
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_i2c.c         \
+    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c         \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim.c         \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_tim_ex.c      \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pwr.c         \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pwr_ex.c      \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_dma.c         \
     Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash.c       \
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash_ex.c    \
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_sd.c          \
-    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_ll_sdmmc.c
+    Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_flash_ex.c
 
 CUBE_SRCS := \
     Core/Src/stm32f4xx_hal_msp.c    \
@@ -97,12 +91,7 @@ CUBE_SRCS := \
 STARTUP_SRC := \
     Drivers/CMSIS/Device/ST/STM32F4xx/Source/Templates/gcc/startup_stm32f405xx.s
 
-FATFS_PRESENT := $(wildcard Middlewares/Third_Party/FatFs/src/ff.c)
-ifneq ($(FATFS_PRESENT),)
-SRCS := $(CUSTOM_SRCS) $(FATFS_SRCS) $(HAL_SRCS) $(CUBE_SRCS)
-else
 SRCS := $(CUSTOM_SRCS) $(HAL_SRCS) $(CUBE_SRCS)
-endif
 OBJS := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
 STARTUP_OBJ := $(BUILD)/startup_stm32f405xx.o
 

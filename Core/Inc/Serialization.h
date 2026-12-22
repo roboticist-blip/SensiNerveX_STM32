@@ -20,7 +20,7 @@
  * At 921600 baud UART: ~8-bit framing → ~352 ms transfer time.
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #ifndef SERIALIZATION_H

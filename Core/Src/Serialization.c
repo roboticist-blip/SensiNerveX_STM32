@@ -15,7 +15,7 @@
  *   Total = 5 + 32268 + 2 = 32275 bytes
  *
  * @author  SensiNerveX Project
- * @version 1.0.0
+ * @version 2.0.1
  */
 
 #include "Serialization.h"

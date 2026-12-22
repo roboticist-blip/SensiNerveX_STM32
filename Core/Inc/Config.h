@@ -1,11 +1,14 @@
-/* Config.h — central configuration for FedVibroSense */
+/* Config.h — central configuration for SensiNerveX */
 
 #ifndef CONFIG_H
 #define CONFIG_H
 
 #include <stdint.h>
 
-#define FL_STANDALONE_MODE         1U
+#define FW_VERSION                 "2.0.1"
+
+/* 0 = federated rounds over RS-485 with fed_server.py, 1 = local training only */
+#define FL_STANDALONE_MODE         0U
 #define FL_MAX_RETRIES             3U
 
 #define SYS_CORE_CLOCK_HZ          168000000UL
@@ -53,71 +56,34 @@
 #define UART_RX_TIMEOUT_MS         5000U
 #define UART_MAX_PAYLOAD_BYTES     (FL_WEIGHT_COUNT * 4U + 16U)
 
-#define MPU6050_I2C_ADDR           0x68U
-#define MPU6050_I2C_ADDR_SHIFTED   (MPU6050_I2C_ADDR << 1)
-#define I2C_TIMEOUT_MS             10U
-#define MPU6050_ACCEL_FS           0U
-#define MPU6050_ACCEL_SENSITIVITY  16384.0f
-#define MPU6050_GYRO_FS            0U
-#define MPU6050_GYRO_SENSITIVITY   131.0f
-#define MPU6050_CALIBRATION_SAMPLES 200U
-#define MPU6050_DLPF_CFG           3U
+/* IMU: BMI270 on SPI1 */
+#define IMU_ACCEL_SENSITIVITY      16384.0f   /* LSB/g at +/-2 g      */
+#define IMU_GYRO_SENSITIVITY       65.536f    /* LSB/dps at +/-500    */
+#define IMU_CALIBRATION_SAMPLES    200U
+#define IMU_TIMEOUT_MS             200U
+#define SPI_TIMEOUT_MS             100U
 
-#define SD_LOGGING_ENABLE          1U
+#define BMI_CS_PORT                GPIOA
+#define BMI_CS_PIN                 GPIO_PIN_4
+#define BMI_INT_PORT               GPIOB
+#define BMI_INT_PIN                GPIO_PIN_0
 
-#define SD_USE_4BIT_BUS            1U
+/* T25S32 NOR flash on SPI2 */
+#define NOR_CS_PORT                GPIOB
+#define NOR_CS_PIN                 GPIO_PIN_12
+#define NOR_PAGE_SIZE              256U
+#define NOR_BLOCK_SIZE             0x10000U
+#define NOR_PROGRAM_TIMEOUT_MS     20U
+#define NOR_ERASE_TIMEOUT_MS       3000U
 
-#define SD_DETECT_GPIO_ENABLE      0U
-#define SD_DETECT_GPIO_PORT        GPIOB
-#define SD_DETECT_GPIO_PIN         GPIO_PIN_2
+/* RS-485 driver enable (DE and /RE tied together) */
+#define RS485_DE_PORT              GPIOA
+#define RS485_DE_PIN               GPIO_PIN_8
 
-#define SD_INIT_TIMEOUT_MS         2000U
-#define SD_MOUNT_RETRY_COUNT       3U
-
-#define SD_LOG_FLUSH_INTERVAL_MS   5000U
-
-#define SD_LOG_DIR                 "LOGS"
-
-/** IMPORTANT: the vendored FatFs config (Middlewares/Third_Party/FatFs/
- *  src/ffconf.h) has _USE_LFN 0 — 8.3 short filenames only, max 8 chars
- *  before the dot. Session files are named PREFIX + 5-digit index + .CSV
- *  (see DataLogger.c DataLogger_OpenSessionFile), so
- *  strlen(SD_LOG_FILE_PREFIX) + 5 MUST be <= 8, or every f_stat() probe
- *  in the free-slot search returns FR_INVALID_NAME instead of FR_NO_FILE
- *  and the search silently exhausts all 99999 candidates without ever
- *  opening a file. "SNX" (3 chars) + 5 digits = 8 — exactly at the limit. */
-#define SD_LOG_FILE_PREFIX         "SNX"
-_Static_assert(sizeof(SD_LOG_FILE_PREFIX) - 1U + 5U <= 8U,
-    "SD_LOG_FILE_PREFIX too long for an 8.3 short filename (prefix + 5 digits must fit in 8 chars)");
-
-#define SD_LOG_MAX_ROW_LEN         160U
-
-/** Feature vector CSV: one row per 1-second window, 500 features + label +
- *  predicted class + 3 probabilities. Independent directory/counter from
- *  the raw IMU stream below, since the two files are used for different
- *  purposes and may be collected at different times. See
- *  DataLogger_LogFeatureWindow(). */
-#define SD_DATA_DIR                "DATA"
-
-#define SD_DATA_FILE_PREFIX        "DAT"
-_Static_assert(sizeof(SD_DATA_FILE_PREFIX) - 1U + 5U <= 8U,
-    "SD_DATA_FILE_PREFIX too long for an 8.3 short filename (prefix + 5 digits must fit in 8 chars)");
-
-/** Raw IMU stream: one row per 100 Hz sample (ax,ay,az,gx,gy,gz,temp_c,
- *  pitch,roll) — the actual sensor readings, not the derived/windowed
- *  feature vector in the DATA file above. This is what's needed to
- *  validate the complementary filter and feature extraction against
- *  ground-truth raw sensor output, independent of everything downstream.
- *  Independent directory/counter from both files above, same reasoning
- *  as SD_DATA_DIR. See DataLogger_LogRawIMU(). */
-#define SD_IMU_DIR                 "IMU"
-
-#define SD_IMU_FILE_PREFIX         "IMU"
-_Static_assert(sizeof(SD_IMU_FILE_PREFIX) - 1U + 5U <= 8U,
-    "SD_IMU_FILE_PREFIX too long for an 8.3 short filename (prefix + 5 digits must fit in 8 chars)");
-
-#define SD_LOG_QUEUE_DEPTH         16U
-#define SD_IMU_QUEUE_DEPTH         64U
+/* Status LEDs */
+#define LED_PORT                   GPIOC
+#define LED_BLUE_PIN               GPIO_PIN_8
+#define LED_RED_PIN                GPIO_PIN_9
 
 /* 
  * SCALABILITY / MODULE FRAMEWORK
@@ -145,9 +111,7 @@ _Static_assert(FEATURE_VECTOR_SIZE == 500U, "FEATURE_VECTOR_SIZE must be 500");
 _Static_assert(FL_LOCAL_EPOCHS > 0U, "FL_LOCAL_EPOCHS must be >= 1");
 _Static_assert(IMU_RING_BUFFER_DEPTH >= FEATURE_WINDOW_SAMPLES,
     "Ring buffer must hold at least one full window");
-_Static_assert(SD_LOG_MAX_ROW_LEN >= 96U,
-    "SD_LOG_MAX_ROW_LEN too small for a full CSV row (timestamp+features+probs)");
-_Static_assert(APP_MAX_MODULES >= 6U,
-    "APP_MAX_MODULES must fit IMU, FeatureExtractor, NN, FLC, Logger, plus room to grow");
+_Static_assert(APP_MAX_MODULES >= 4U,
+    "APP_MAX_MODULES must fit all registered modules");
 
 #endif /* CONFIG_H */

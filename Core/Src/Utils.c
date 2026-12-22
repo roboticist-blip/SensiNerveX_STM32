@@ -3,7 +3,7 @@
  * @brief   Utility function implementations
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #include "Utils.h"

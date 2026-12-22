@@ -1,110 +1,49 @@
 /**
  * @file    DataLogger.h
- * @brief   Application-level SD logging service.
+ * @brief   Binary record logger on the T25S32 NOR flash, exported as CSV over UART
  *
- * This is the ONLY module that main.c and FederatedClient.c should talk
- * to for persistence. It owns the FatFs FATFS/FIL objects, session-file
- * naming, periodic flush policy, and mount-failure recovery.
+ * Three append-only regions (a region stops when full, nothing is overwritten):
+ *   LOG   2 MB   32-byte records    window results and FL round summaries
+ *   DATA  1 MB   2048-byte records  500-value feature vectors   (capture mode)
+ *   IMU   1 MB   32-byte records    100 Hz raw samples          (capture mode)
  *
- * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
-
 #ifndef DATALOGGER_H
 #define DATALOGGER_H
 
 #include <stdint.h>
+#include "stm32f4xx_hal.h"
 #include "Config.h"
-#include "AppModule.h"
 
-typedef enum {
-    DLOG_OK             = 0,
-    DLOG_ERR_MOUNT      = 1,
-    DLOG_ERR_OPEN       = 2,
-    DLOG_ERR_WRITE      = 3,
-    DLOG_ERR_QUEUE_FULL = 4,   
-    DLOG_DISABLED       = 5,   
-} DataLogger_Status_t;
+typedef enum { DLOG_LOG = 0, DLOG_DATA = 1, DLOG_IMU = 2, DLOG_REGIONS = 3 } DataLogger_Region_t;
 
 typedef struct {
-    uint32_t log_rows_written;
-    uint32_t log_rows_dropped;   
-    uint32_t log_write_errors;
-    uint32_t data_rows_written;
-    uint32_t data_write_errors;
-    uint32_t imu_rows_written;
-    uint32_t imu_rows_dropped;   
-    uint32_t imu_write_errors;
-    uint32_t remount_count;      
-    uint8_t  log_mounted;
-    uint8_t  data_mounted;
-    uint8_t  imu_mounted;
+    uint32_t used[DLOG_REGIONS];
+    uint32_t capacity[DLOG_REGIONS];
+    uint32_t dropped;
+    uint32_t write_errors;
+    uint16_t session;
+    uint8_t  ready;
+    uint8_t  capture;
 } DataLogger_Stats_t;
 
-/**
- * @brief  Register this module with the AppModule table (main.c calls
- *         AppModule_Register(&g_datalogger_module) once at boot).
- *         Init() mounts the filesystem and opens/creates both session
- *         files; Tick() drains one queued LOG row per call.
- */
-extern AppModule_t g_datalogger_module;
+uint8_t DataLogger_Init(SPI_HandleTypeDef *hspi);
 
-/**
- * @brief  Enqueue one inference-window row to the LOG file.
- *         Format: "W,seq,millis,pitch,roll,pred,p_normal,p_imbalance,p_looseness,label\r\n"
- *         Never blocks on SD I/O — returns immediately.
- * @return DLOG_OK, or DLOG_ERR_QUEUE_FULL if the ring buffer is saturated
- *         (in which case this row is dropped and log_rows_dropped increments).
- */
-DataLogger_Status_t DataLogger_LogWindow(uint32_t seq, uint32_t millis,
-                                          float pitch, float roll,
-                                          uint8_t pred,
-                                          float p_normal, float p_imbalance, float p_looseness,
-                                          uint8_t label);
+void DataLogger_LogWindow(uint32_t seq, uint32_t millis, float pitch, float roll,
+                          uint8_t pred, const float prob[NN_OUTPUT_SIZE], uint8_t label);
+void DataLogger_LogFLRound(uint32_t round, uint32_t millis, float mean_loss,
+                           uint32_t total_samples, uint8_t server_connected);
+void DataLogger_LogRawWindow(uint32_t seq, uint32_t millis, uint8_t label, uint8_t pred,
+                             const float prob[NN_OUTPUT_SIZE], const float *features);
+void DataLogger_LogRawIMU(uint32_t seq, uint32_t micros,
+                          float ax, float ay, float az,
+                          float gx, float gy, float gz,
+                          uint8_t label, uint8_t pred);
 
-/**
- * @brief  Enqueue one FL round-summary row to the LOG file.
- *         Format: "FL,round,millis,mean_loss,total_samples,server_connected\r\n"
- */
-DataLogger_Status_t DataLogger_LogFLRound(uint32_t round, uint32_t millis,
-                                           float mean_loss, uint32_t total_samples,
-                                           uint8_t server_connected);
-
-/**
- * @brief  Write one full raw-dataset row to the DATA file: ground-truth
- *         label, the model's own prediction/confidence at capture time,
- *         and the complete feature_len-length raw feature vector.
- *         BLOCKING — see the design note in DataLogger.h's header comment
- *         and in DataLogger.c above this function's implementation for
- *         why this one is synchronous while LogWindow()/LogFLRound()
- *         aren't. Safe to call once per second (the window cadence this
- *         project uses); not safe to call at IMU sample rate.
- * @param  feature_vec  Pointer to a feature_len-length float array.
- * @param  feature_len  Must equal FEATURE_VECTOR_SIZE for header/data
- *                       column counts to line up; passed explicitly
- *                       rather than hardcoded so a future feature-vector
- *                       resize doesn't silently desync the two.
- */
-DataLogger_Status_t DataLogger_LogRawWindow(uint32_t seq, uint32_t millis,
-                                             uint8_t label, uint8_t pred,
-                                             float p_normal, float p_imbalance, float p_looseness,
-                                             const float *feature_vec, uint16_t feature_len);
-
-DataLogger_Status_t DataLogger_LogRawIMU(uint32_t seq, uint32_t micros,
-                                          float ax, float ay, float az,
-                                          float gx, float gy, float gz,
-                                          uint8_t label, uint8_t pred);
-
-/**
- * @brief  Force-flush both open files to the card immediately (used by
- *         the 'f' UART debug command and before a controlled power-down).
- *         Blocking.
- */
-void DataLogger_Flush(void);
-
-/**
- * @brief  Snapshot of counters for the 's'/'w'-style status commands.
- */
+void DataLogger_SetCapture(uint8_t on);
 void DataLogger_GetStats(DataLogger_Stats_t *out);
+void DataLogger_Dump(DataLogger_Region_t region);   /* blocking */
+void DataLogger_Erase(void);                        /* blocking */
 
 #endif /* DATALOGGER_H */

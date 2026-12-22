@@ -23,7 +23,7 @@
  *  Cross-over frequency: fc = 1/(2πτ) ≈ 0.32 Hz
  *
  * @author  SensiNerveX Project
- * @version 2.0.0
+ * @version 2.0.1
  */
 
 #include "ComplementaryFilter.h"
@@ -111,7 +111,7 @@ float CF_AccelRoll(float ax, float ay, float az)
  * @param  imu     Scaled IMU sample (m/s² and °/s)
  * @param  out     Computed pitch, roll, and vibration magnitudes
  */
-void CF_Update(CF_State_t *state, const MPU6050_Data_t *imu, CF_Output_t *out)
+void CF_Update(CF_State_t *state, const IMU_Data_t *imu, CF_Output_t *out)
 {
     float pitch_acc = CF_AccelPitch(imu->ax, imu->ay, imu->az);
     float roll_acc  = CF_AccelRoll (imu->ax, imu->ay, imu->az);
